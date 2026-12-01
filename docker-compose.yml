@@ -20,7 +20,7 @@ services:
       - traefik.docker.network=traefik
       - traefik.enable=true
       - traefik.http.routers.flow-deploy-docs.entrypoints=web,websecure
-      - traefik.http.routers.flow-deploy-docs.middlewares=compression,securityheaders
+      - traefik.http.routers.flow-deploy-docs.middlewares=compression,securityheaders,catch-server-errors
       - traefik.http.routers.flow-deploy-docs.rule=Host(`${DOMAIN}`)
       - traefik.http.routers.flow-deploy-docs.tls=${TLS_ENABLED:-false}
       - traefik.http.services.flow-deploy-docs.loadbalancer.server.port=80
