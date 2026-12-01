@@ -163,11 +163,17 @@ def test_restore_that_cannot_list_stopped_containers_exits_3(host):
     assert deploy(tag="v2", cmd=COMPOSE_CMD) == 3
 
 
-def test_restore_cannot_inspect_exits_3(host):
-    """The scheduler started healthy, so its restore must inspect what's running."""
+def test_restore_cannot_list_exits_3(host, capsys):
+    """The scheduler started healthy, so its restore must list what's running."""
     host.unhealthy_services.add(("worker", "v2"))
-    host.fail("docker inspect --format {{.Id}} {{.Image}} scheduler", skip=1)  # past the snapshot
+    # Past the snapshot's, the drain's and the start's listings.
+    host.fail(
+        "service=scheduler --filter label=com.docker.compose.project=proj "
+        "--filter status=running --filter",
+        skip=3,
+    )
     assert deploy(tag="v2", cmd=COMPOSE_CMD) == 3
+    assert "cannot restore scheduler: its containers can't be listed" in capsys.readouterr().out
 
 
 def test_restore_from_latest_uses_the_previous_commit(monkeypatch, tmp_path):

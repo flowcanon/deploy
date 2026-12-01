@@ -71,6 +71,9 @@ class Previous:
     image_id: str = ""  # the image its containers ran (the most common, if mixed)
     image_ref: str = ""  # how docker named it: repo:tag, repo@digest, ...
     restore_tag: str | None = None  # the git tag or SHA that brings image_id back
+    container_ids: set[str] = field(default_factory=set)  # its containers (docker ps IDs)
+    pinned: bool = False  # its image is fixed in compose, not by DEPLOY_TAG
+    project: str = ""  # the compose project it runs in
 
 
 @dataclass
@@ -85,6 +88,7 @@ class _Run:
     shipped: list[str] = field(default_factory=list)  # rolling services deployed or deploying
     aborted: str | None = None  # the rolling service whose own abort kept its old container
     whole_project: bool = True  # every app service is in this deploy
+    previous_record: dict | None = None  # the deploy record before this deploy
 
     def revert(self, reason: str) -> int:
         """Put everything back as it was before the deploy.
@@ -119,10 +123,22 @@ class _Run:
         return _degraded(", ".join(problems)) if problems else EXIT_FAILED
 
     def _record_previous_tag(self) -> None:
-        """After a revert, record the previous tag if every service shared one."""
-        tags = {p.restore_tag for p in self.previous.values() if p.replicas}
+        """After a revert, record the previous tag if every service shared one.
+
+        Pinned services don't vote: their images come from the compose file
+        at the restored commit. When every service is pinned, the release is
+        the restored commit, named by the previous record if it was that commit.
+        """
+        tagged = [p for p in self.previous.values() if not p.pinned]
+        tags = {p.restore_tag for p in tagged if p.replicas}
         if self.whole_project and len(tags) == 1 and None not in tags:
             deployed.write(tags.pop(), self.previous_sha or "")
+        elif self.whole_project and self.previous and not tagged and self.previous_sha:
+            record = self.previous_record or {}
+            if record.get("sha") == self.previous_sha:
+                deployed.write(record["tag"], self.previous_sha, record.get("resources"))
+            else:
+                deployed.write(self.previous_sha, self.previous_sha)
         elif self.previous:
             deployed.clear()
 
@@ -222,6 +238,7 @@ def _deploy_locked(
     # Protected by the lock so concurrent deploys can't race on checkout.
     # Must happen before config parsing so we read the compose file
     # from the target commit, not whatever is currently checked out.
+    run.previous_record = deployed.read()
     git_code, run.previous_sha = git.preflight_and_checkout(tag if tag_provided else None)
     if git_code != 0:
         return EXIT_FAILED
@@ -245,7 +262,7 @@ def _deploy_locked(
     log.info(f"tag: {tag}")
     log.info(f"services: {service_names}")
     log.info("")
-    _warn_untagged_images(app_services, tag)
+    _note_pinned_images(app_services, tag)
 
     run.project = compose_dict.get("name", "")
     project = run.project
@@ -271,11 +288,19 @@ def _deploy_locked(
     if not _snapshot(run, app_services, tag):
         return EXIT_FAILED if git.restore(run.previous_sha) else _degraded("git restore failed")
 
+    # Pinned services are pulled now, and left alone if nothing changed: a
+    # release that bumps one upstream image doesn't restart the rest.
+    unchanged = _unchanged_pinned(run, app_services, tag)
+    if unchanged is None:
+        return EXIT_FAILED if git.restore(run.previous_sha) else _degraded("git restore failed")
+    pulled = {s.name for s in app_services if run.previous[s.name].pinned}
+    changed = [s for s in app_services if s.name not in unchanged]
+
     # app_services is in deploy.order. Services start in that order and stop
     # in reverse, so a worker comes up after the web and API it depends on,
     # and drains before them.
-    drain_first = [s for s in app_services if s.drains_first]
-    rolling = [s for s in app_services if not s.drains_first]
+    drain_first = [s for s in changed if s.drains_first]
+    rolling = [s for s in changed if not s.drains_first]
     dirty = []  # services whose own failure cleanup also failed
 
     def failed(reason: str) -> int:
@@ -287,7 +312,8 @@ def _deploy_locked(
     # Phase 1: drain-first services stop, in reverse deploy order, before
     # anything rolls, so none of their old code runs beside new code.
     for svc in reversed(drain_first):
-        if _drain_service(svc, tag, compose_cmd, run.drained, project=project) != 0:
+        pull = svc.name not in pulled
+        if _drain_service(svc, tag, compose_cmd, run.drained, project=project, pull=pull) != 0:
             return failed("deploy aborted")
 
     # Phase 2: rolling services, in deploy order, as before.
@@ -296,7 +322,8 @@ def _deploy_locked(
         # health wait, say) then rolls it back like any shipped service,
         # which keeps an old container that's still running.
         run.shipped.append(svc.name)
-        result = _deploy_service(svc, tag, compose_cmd, project=project)
+        pull = svc.name not in pulled
+        result = _deploy_service(svc, tag, compose_cmd, project=project, pull=pull)
         if result == SVC_DIRTY:
             dirty.append(svc.name)
         if result != SVC_OK and run.previous[svc.name].replicas:
@@ -324,7 +351,7 @@ def _deploy_locked(
         return failed(f"{', '.join(failures)} failed to start")
 
     if run.whole_project:
-        deployed.write(tag, git.current_sha())
+        deployed.write(tag, git.current_sha(), {s.name: s.resources for s in app_services})
     else:
         # Services now run different tags; no one tag describes the host.
         deployed.clear()
@@ -341,20 +368,87 @@ def _deploy_locked(
     return EXIT_OK
 
 
-def _warn_untagged_images(services: list[config.ServiceConfig], tag: str) -> None:
-    """Warn about app images that don't follow DEPLOY_TAG.
+def _note_pinned_images(services: list[config.ServiceConfig], tag: str) -> None:
+    """Say which app images are pinned in compose rather than following DEPLOY_TAG.
 
-    Such an image deploys whatever its fixed reference names (often
-    ``:latest``, possibly an unreleased build), and a revert can't target the
-    previous version.
+    A pinned service runs the image its compose file names at the deployed
+    commit, and a revert brings back the previous commit's. That's how stock
+    images (vaultwarden/server:1.32.0) deploy. Without a tag, it's ``:latest``
+    as pulled now, which a revert can't bring back: the warning says so.
     """
     for svc in services:
-        if svc.image and containers.image_tag(svc.image) != tag:
+        if not svc.pins_image(tag):
+            continue
+        if containers.image_tag(svc.image) in (None, "latest"):
             log.warning(
-                f"{svc.name}'s image ({svc.image}) doesn't use DEPLOY_TAG, so this "
-                "deploy runs whatever it names and a revert can't target the previous "
-                "version. Name it repo:${DEPLOY_TAG:-latest}."
+                f"{svc.name}'s image ({svc.image}) is neither pinned to a version nor "
+                "follows DEPLOY_TAG, so a revert can't bring back the build it replaces. "
+                "Pin a version, or name it repo:${DEPLOY_TAG:-latest}."
             )
+        else:
+            log.info(f"{svc.name}: {svc.image} (pinned in compose)")
+
+
+def _unchanged_pinned(run: _Run, services: list[config.ServiceConfig], tag: str) -> set[str] | None:
+    """Pull each pinned service; return the names of those with nothing to deploy.
+
+    Unchanged means every running container has the config hash compose
+    would give it now and runs the image just pulled. A pinned service
+    that isn't running is never unchanged: a deploy brings its services up.
+    None if a pull or a docker call failed (nothing has changed yet).
+    """
+    env = {"DEPLOY_TAG": tag}
+    unchanged = set()
+    for svc in services:
+        prev = run.previous[svc.name]
+        if not prev.pinned:
+            continue
+        log.service_start(svc.name)
+        if not _pull(svc, env, run.compose_cmd):
+            log.service_end()
+            return None
+        if prev.replicas and _matches_running(svc, prev, env, run.compose_cmd, run.previous_record):
+            log.step("unchanged; not redeploying")
+            unchanged.add(svc.name)
+        log.service_end()
+    return unchanged
+
+
+def _matches_running(
+    svc: config.ServiceConfig,
+    prev: Previous,
+    env: dict,
+    compose_cmd: list[str],
+    run_record: dict | None = None,
+) -> bool:
+    """True if ``svc``'s containers already match its config, resources and image, and serve.
+
+    Resources (the top-level networks, volumes, secrets and configs it uses)
+    are compared with the last deploy's record: with no record of them, the
+    service counts as changed.
+
+    Serving: every container is running (none restarting) and, unless
+    deploy.healthcheck.skip, healthy. A crash-looping or unhealthy service is
+    redeployed, so the deploy's health gate decides, never a skip.
+    Anything docker or compose can't answer counts as changed, so the
+    service is redeployed rather than skipped.
+    """
+    want_hash = compose.config_hash(svc.name, env=env, cmd=compose_cmd)
+    want_image = containers.local_image_id(svc.image) if svc.image else None
+    ids = sorted(prev.container_ids)
+    hashes = containers.config_hashes(ids)
+    images = containers.image_ids(ids)
+    if not want_hash or not want_image or hashes is None or images is None:
+        return False
+    if not all(hashes[i] == want_hash and images[i] == want_image for i in ids):
+        return False
+    recorded = (run_record or {}).get("resources") or {}
+    if recorded.get(svc.name) != svc.resources:
+        return False
+    running = containers.list_containers_for_service(svc.name, project=prev.project)
+    if running is None or {c["ID"] for c in running} != prev.container_ids:
+        return False
+    return svc.healthcheck_skip or all(containers.get_container_health(i) == "healthy" for i in ids)
 
 
 def _snapshot(run: _Run, services: list[config.ServiceConfig], tag: str) -> bool:
@@ -371,7 +465,9 @@ def _snapshot(run: _Run, services: list[config.ServiceConfig], tag: str) -> bool
         if ids is None:
             log.error(f"could not inspect {svc.name}'s containers; nothing was changed")
             return False
-        prev = Previous(svc, replicas=len(ctrs))
+        pinned = svc.pins_image(tag)
+        prev = Previous(svc, replicas=len(ctrs), pinned=pinned, project=run.project)
+        prev.container_ids = {c["ID"] for c in ctrs}
         if ctrs:
             counts = Counter(ids[c["ID"]] for c in ctrs)
             prev.image_id = counts.most_common(1)[0][0]
@@ -381,12 +477,16 @@ def _snapshot(run: _Run, services: list[config.ServiceConfig], tag: str) -> bool
                     f"{svc.name} is running {len(counts)} different images; a revert "
                     f"restores the most common, {prev.image_ref}"
                 )
-            prev.restore_tag = _restore_tag(prev, run.previous_sha, tag)
+            # From what runs, not from this release's compose file: a release
+            # that pins a service's image may replace one that followed DEPLOY_TAG.
+            prev.restore_tag = _restore_tag(prev, run.previous_sha, tag, quiet=pinned)
         run.previous[svc.name] = prev
     return True
 
 
-def _restore_tag(prev: Previous, previous_sha: str | None, deploy_tag: str) -> str | None:
+def _restore_tag(
+    prev: Previous, previous_sha: str | None, deploy_tag: str, quiet: bool = False
+) -> str | None:
     """The DEPLOY_TAG a revert brings ``prev.svc`` back with: a git tag or commit SHA.
 
     The tag the containers were started from, when it's a ref in this repo (a
@@ -407,6 +507,8 @@ def _restore_tag(prev: Previous, previous_sha: str | None, deploy_tag: str) -> s
         and containers.local_image_id(named) == prev.image_id
     ):
         return tag
+    if quiet:  # a pinned image: the previous commit's compose file names it
+        return previous_sha
     if previous_sha == deploy_tag:
         # Redeploying the commit that's running: git has no other name for the
         # build running now, so a revert restores this commit as pulled now.
@@ -492,8 +594,7 @@ def _resolve_app_services(
 
 
 def _pull(svc: config.ServiceConfig, env: dict, compose_cmd: list[str]) -> bool:
-    image_name = (svc.image or svc.name).rsplit(":", 1)[0]
-    log.step(f"pulling {image_name}:{env['DEPLOY_TAG']}...")
+    log.step(f"pulling {svc.image or svc.name}...")
     pull_start = time.time()
     result = compose.compose_run(["pull", svc.name], env=env, cmd=compose_cmd)
     if result.returncode != 0:
@@ -509,6 +610,7 @@ def _drain_service(
     compose_cmd: list[str],
     drained: list[str],
     project: str = "",
+    pull: bool = True,
 ) -> int:
     """Pull the new image, then stop and remove the running containers.
 
@@ -523,7 +625,7 @@ def _drain_service(
     svc_start = time.time()
     env = {"DEPLOY_TAG": tag}
 
-    if not _pull(svc, env, compose_cmd):
+    if pull and not _pull(svc, env, compose_cmd):
         log.service_end()
         return 1
 
@@ -637,22 +739,24 @@ def _remove_all(ctrs: list[dict], timeout: int) -> bool:
     return ok
 
 
-def _remove_stopped(svc: config.ServiceConfig, project: str, keep_image: str | None = None) -> bool:
+def _remove_stopped(
+    svc: config.ServiceConfig, project: str, keep: set[str] | frozenset = frozenset()
+) -> bool:
     """Remove ``svc``'s stopped leftovers (a stop that worked, then an rm that didn't).
 
     `compose up --scale` starts stopped containers before creating new ones,
-    so a revert would otherwise bring back whatever image a leftover has.
-    Leftovers on ``keep_image`` are kept: restarting one restores that image.
+    so a revert would otherwise bring back whatever image and config a
+    leftover has. Containers in ``keep`` (the ones running before the deploy)
+    are kept: restarting one restores exactly what ran.
     """
     stopped = containers.list_containers_for_service(
         svc.name, project=project, statuses=("created", "exited", "dead")
     )
-    ids = containers.image_ids([c["ID"] for c in stopped]) if stopped is not None else None
-    if ids is None:
-        log.failure(f"cannot revert {svc.name}: its stopped containers can't be inspected")
+    if stopped is None:
+        log.failure(f"cannot revert {svc.name}: its stopped containers can't be listed")
         return False
     ok = True
-    for ctr in [c for c in stopped if keep_image is None or ids[c["ID"]] != keep_image]:
+    for ctr in [c for c in stopped if c["ID"] not in keep]:
         if not containers.remove_container(ctr["ID"]):
             log.failure(f"could not remove stopped {svc.name} container {ctr['ID'][:7]}")
             ok = False
@@ -672,18 +776,19 @@ def _roll_back(prev: Previous, compose_cmd: list[str], project: str) -> bool:
     ctrs = containers.list_containers_for_service(
         svc.name, project=project, statuses=("running", "restarting")
     )
-    ids = containers.image_ids([c["ID"] for c in ctrs]) if ctrs is not None else None
-    if ids is None:
-        log.failure(f"cannot roll {svc.name} back: its containers can't be inspected")
+    if ctrs is None:
+        log.failure(f"cannot roll {svc.name} back: its containers can't be listed")
         return False
     if not prev.replicas:
         log.step(f"{svc.name} had no container before the deploy; removing the new one")
         return _remove_all(ctrs, timeout=svc.drain)
-    newer = [c for c in ctrs if ids[c["ID"]] != prev.image_id]
+    # By container, not image: a release that only changed config (labels,
+    # environment) runs the same image in a container that must still go.
+    newer = [c for c in ctrs if c["ID"] not in prev.container_ids]
     if len(newer) < len(ctrs):
-        # The cutover's cleanup failed, so the previous image still runs beside
-        # the new one. A rolling deploy can't tell them apart by tag here.
-        log.step(f"{svc.name} still runs its previous image; removing the new container(s)")
+        # The cutover's cleanup failed, so the previous container still runs
+        # beside the new one. A rolling deploy can't tell them apart by tag here.
+        log.step(f"{svc.name} still runs its previous container; removing the new one(s)")
         return _remove_all(newer, timeout=svc.drain) and _scale_to_previous(
             prev, compose_cmd, project
         )
@@ -703,18 +808,17 @@ def _restore_drained(previous: list[Previous], compose_cmd: list[str], project: 
     ok = True
     for prev in sorted(previous, key=lambda p: (p.svc.order, p.svc.file_order)):
         svc = prev.svc
-        if not _remove_stopped(svc, project, keep_image=prev.image_id):
+        if not _remove_stopped(svc, project, keep=prev.container_ids):
             ok = False
             continue
         ctrs = containers.list_containers_for_service(
             svc.name, project=project, statuses=("running", "restarting")
         )
-        ids = containers.image_ids([c["ID"] for c in ctrs]) if ctrs is not None else None
-        if ids is None:
-            log.failure(f"cannot restore {svc.name}: its containers can't be inspected")
+        if ctrs is None:
+            log.failure(f"cannot restore {svc.name}: its containers can't be listed")
             ok = False
             continue
-        newer = [c for c in ctrs if ids[c["ID"]] != prev.image_id]
+        newer = [c for c in ctrs if c["ID"] not in prev.container_ids]
         if newer:
             log.step(f"draining {len(newer)} new {svc.name} container(s)...")
             if not _remove_all(newer, timeout=svc.drain):
@@ -798,6 +902,12 @@ def _deploy_service(
     if pull and not _pull(svc, env, compose_cmd):
         return end(SVC_FAILED)
 
+    # What runs now, so the container the scale-up adds can be told apart
+    # even when old and new share an image tag (pinned images, redeploys).
+    before = containers.list_containers_for_service(
+        svc.name, project=project, statuses=("running", "restarting")
+    )
+
     # 2. Scale to 2
     log.step("starting new container...")
     result = compose.compose_run(
@@ -821,7 +931,12 @@ def _deploy_service(
         )
         return end(SVC_FAILED if _scale_back(svc.name, env, compose_cmd) else SVC_DIRTY)
 
-    old, new = containers.identify_old_new(ctrs, tag)
+    added = [c for c in ctrs if before is not None and c["ID"] not in {b["ID"] for b in before}]
+    if len(added) == 1:
+        new = added[0]
+        old = next(c for c in ctrs if c is not new)
+    else:
+        old, new = containers.identify_old_new(ctrs, tag)
     if old is None or new is None:
         log.failure("Could not identify old/new containers")
         return end(SVC_FAILED if _scale_back(svc.name, env, compose_cmd) else SVC_DIRTY)
@@ -917,16 +1032,16 @@ def _dry_run(tag: str, services: list[config.ServiceConfig]) -> None:
     drain_first = [s for s in services if s.drains_first]
     for svc in reversed(drain_first):
         log.service_start(svc.name)
-        image_name = (svc.image or svc.name).rsplit(":", 1)[0]
-        log.step(f"would pull {image_name}:{tag}")
+        log.step(f"would pull {svc.image or svc.name}")
         log.step(f"would drain running containers first ({svc.drain}s timeout)")
         log.service_end()
     for svc in services:
         if svc.drains_first:
             continue
         log.service_start(svc.name)
-        image_name = (svc.image or svc.name).rsplit(":", 1)[0]
-        log.step(f"would pull {image_name}:{tag}")
+        log.step(f"would pull {svc.image or svc.name}")
+        if svc.pins_image(tag):
+            log.step("(skipped if its config and image are unchanged)")
         log.step(f"would scale to 2, health check (timeout: {svc.healthcheck_timeout}s)")
         log.step(f"would drain old container ({svc.drain}s timeout)")
         log.step("would scale back to 1")

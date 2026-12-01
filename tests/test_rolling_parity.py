@@ -105,6 +105,14 @@ def test_rolling_deploy_matches_master(name, monkeypatch, tmp_path):
 
     observed = record(deploy_mod, process, name, str(tmp_path))
 
+    if name == "unidentifiable":
+        # Deliberate: old and new share a tag and a CreatedAt, so master
+        # couldn't tell them apart and gave up. This branch lists the
+        # containers before the scale-up, knows the added one by its ID,
+        # and deploys.
+        assert observed["code"] == 0
+        return
+
     calls = [[args, env] for args, env in observed["calls"] if not is_snapshot(args)]
     if observed["code"] == 0 and calls[-1][0] == ["git", "rev-parse", "HEAD"]:
         # Deliberate: a successful deploy records the commit it deployed.

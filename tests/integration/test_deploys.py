@@ -559,3 +559,57 @@ def test_flow_deploy_never_leaves_the_wrapper_to_find_deploy_tag(stack):
         ran = stack.flow(*args)
         assert ran.returncode == 0, (args, ran.stderr)
         assert "script/prod: set DEPLOY_TAG" not in ran.stderr
+
+
+def pinned(version, labels=None, **kwargs):
+    """A stub service whose image is pinned in compose, as a stock image is."""
+    svc = service(image=f"${{REGISTRY}}/stub:{version}", **kwargs)
+    svc["labels"].update(labels or {})
+    return svc
+
+
+def pinned_stack(web="v1", worker="v1", web_labels=None):
+    return {
+        "services": {
+            "web": pinned(web, web_labels, order=100),
+            "worker": pinned(worker, order=200, strategy="drain-first"),
+        }
+    }
+
+
+def test_pinned_stack_deploys_what_changed_and_names_the_release_by_ref(stack):
+    stack.commit("r1", pinned_stack())
+    stack.commit("r2", pinned_stack(web="v2"))
+    stack.up(None, ref="r1")
+
+    tag = stack.flow("tag")
+    assert tag.stdout.strip() == stack.sha("r1"), tag.stderr  # never deployed: HEAD
+    # The first deploy redeploys everything once (no record of resources yet).
+    first = stack.deploy("r1")
+    assert first.returncode == 0, first.stdout + first.stderr
+    worker = stack.container_ids("worker")
+
+    result = stack.deploy("r2")
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert stack.running() == {"web": ["v2"], "worker": ["v1"]}
+    assert stack.container_ids("worker") == worker, "unchanged worker was redeployed"
+    assert "unchanged; not redeploying" in result.stdout
+    assert stack.flow("tag").stdout.strip() == "r2"
+
+
+def test_pinned_stack_revert_restores_images_and_labels(stack):
+    stack.commit("r1", pinned_stack())
+    stack.commit("r2", pinned_stack(worker="unhealthy", web_labels={"traefik.enable": "true"}))
+    stack.up(None, ref="r1")
+    assert stack.deploy("r1").returncode == 0  # records r1
+
+    result = stack.deploy("r2")
+
+    assert_reverted(
+        stack, {"web": ["v1"], "worker": ["v1"]}, result.returncode, result.stdout, previous="r1"
+    )
+    ids = stack.container_ids("web")
+    labels = stack.inspect(list(ids))[0]["Config"]["Labels"]
+    assert "traefik.enable" not in labels, "web's label change wasn't reverted"
+    assert stack.record()["tag"] == "r1"

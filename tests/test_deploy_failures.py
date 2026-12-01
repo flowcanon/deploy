@@ -195,7 +195,9 @@ def test_rolling_unidentifiable_containers_scale_back(
 ):
     chdir(monkeypatch, tmp_path)
     host = FakeHost(stack(web=app()), running={"web": ["v2"]}).install(monkeypatch)
-    # Same tag on both, so old and new are told apart by CreatedAt: make them equal.
+    # The listing before the scale-up fails, so the new container can't be told
+    # by ID; same tag on both, so not by tag either; and CreatedAt is made equal.
+    host.fail("status=restarting --format", skip=1, times=1)
     monkeypatch.setattr(deploy_mod.containers, "identify_old_new", lambda ctrs, tag: (None, None))
     if scale_back_fails:
         host.fail("--scale web=1 web")

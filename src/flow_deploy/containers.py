@@ -191,3 +191,31 @@ def local_image_id(ref: str) -> str | None:
     """The ID of the local image ``ref`` names (``repo:tag``), or None if there's none."""
     result = process.run(["docker", "image", "inspect", "--format", "{{.Id}}", ref])
     return result.stdout.strip() or None if result.returncode == 0 else None
+
+
+CONFIG_HASH_LABEL = "com.docker.compose.config-hash"
+
+
+def config_hashes(container_ids: list[str]) -> dict[str, str] | None:
+    """Each container's compose config hash (empty if unlabelled), keyed by the IDs given.
+
+    None if docker inspect fails.
+    """
+    if not container_ids:
+        return {}
+    fmt = f'{{{{.Id}}}} {{{{index .Config.Labels "{CONFIG_HASH_LABEL}"}}}}'
+    result = process.run(["docker", "inspect", "--format", fmt, *container_ids])
+    if result.returncode != 0:
+        return None
+    full = {}
+    for line in result.stdout.splitlines():
+        cid, _, digest = line.strip().partition(" ")
+        if cid:
+            full[cid] = digest.strip()
+    found = {}
+    for short in container_ids:
+        match = next((h for cid, h in full.items() if cid.startswith(short)), None)
+        if match is None:
+            return None
+        found[short] = match
+    return found
