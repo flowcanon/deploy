@@ -209,7 +209,7 @@ def test_rollback_that_cannot_list_stopped_containers_exits_3(host, capsys):
     host.unhealthy_services.add(("worker", "v2"))
     host.fail("--filter status=created")
     assert deploy(tag="v2", cmd=COMPOSE_CMD) == 3
-    assert "its stopped containers can't be inspected" in capsys.readouterr().out
+    assert "its stopped containers can't be listed" in capsys.readouterr().out
 
 
 def test_rollback_that_cannot_remove_a_stopped_leftover_exits_3(host, capsys):
@@ -241,11 +241,16 @@ def test_stopped_new_container_that_cannot_be_removed_on_revert_exits_3(host, ca
     assert "web's stopped new container could not be removed" in capsys.readouterr().err
 
 
-def test_rollback_that_cannot_inspect_exits_3(host, capsys):
+def test_rollback_that_cannot_list_exits_3(host, capsys):
     host.unhealthy_services.add(("worker", "v2"))
-    host.fail("docker inspect --format {{.Id}} {{.Image}} web", skip=1)  # past the snapshot
+    # Past the snapshot's listing and the one before web's scale-up.
+    host.fail(
+        "service=web --filter label=com.docker.compose.project=proj "
+        "--filter status=running --filter",
+        skip=2,
+    )
     assert deploy(tag="v2", cmd=COMPOSE_CMD) == 3
-    assert "cannot roll web back: its containers can't be inspected" in capsys.readouterr().out
+    assert "cannot roll web back: its containers can't be listed" in capsys.readouterr().out
 
 
 def test_renamed_compose_project_is_refused(host, capsys):
@@ -408,9 +413,9 @@ def test_container_shown_by_image_id_restores_by_the_previous_commit(monkeypatch
     assert host.running_images() == {"web": [ctr.image_id]}
 
 
-def test_image_that_ignores_deploy_tag_warns(monkeypatch, tmp_path, capsys):
+def test_image_that_is_neither_pinned_nor_tagged_warns(monkeypatch, tmp_path, capsys):
     chdir(monkeypatch, tmp_path)
     fixed = stack(web=app(image="ghcr.io/myorg/myapp"))
     FakeHost(fixed, running={"web": ["latest"]}).install(monkeypatch)
     deploy(tag="v2", cmd=COMPOSE_CMD)
-    assert "web's image (ghcr.io/myorg/myapp) doesn't use DEPLOY_TAG" in capsys.readouterr().err
+    assert "web's image (ghcr.io/myorg/myapp) is neither pinned" in capsys.readouterr().err

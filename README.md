@@ -263,8 +263,41 @@ image: ghcr.io/myorg/myapp:${DEPLOY_TAG:-latest}
 #                    image: ${DOCKER_IMAGE}
 ```
 
-A deploy warns when an app service's rendered image doesn't end in `:<tag>`.
-Such a service keeps running whatever the compose file names.
+### Stock images pinned in compose
+
+A service can pin an upstream image instead, with no image of your own to build:
+
+```yaml
+services:
+  vaultwarden:
+    image: vaultwarden/server:1.32.0
+    labels:
+      deploy.role: app
+      deploy.strategy: drain-first   # one SQLite file: never two at once
+    healthcheck:
+      test: ["CMD", "/healthcheck.sh"]
+```
+
+Then the git ref is the release. `flow-deploy deploy --tag v3` checks out
+`v3` and brings up the images its compose file pins. A revert checks out the
+previous commit and brings back the images *it* pins. Bumping a version, or
+editing a label, is a commit, and merge → CI → deploy works without building
+anything.
+
+Each pinned service is pulled first and skipped when nothing about it changed:
+its compose config hash, its image, and the top-level networks, volumes,
+secrets and configs it uses (compared with the last deploy's record), and its
+containers are running and healthy. So bumping one image restarts only that
+service. The first deploy on a host has no record to compare with and
+redeploys everything once. Changes to the *contents* of bind-mounted files
+aren't covered and don't redeploy anything. A pin without a version (`:latest`) is redeployed whenever
+upstream moves it, but a revert can't bring back the old build, and the deploy
+warns. A stack can mix pinned and `DEPLOY_TAG` services.
+
+On an all-pinned stack, `flow-deploy tag` prints the deployed ref (from
+`.git/deploy-tag` when it records the checked-out commit), otherwise the
+checked-out SHA. So a fail-closed `script/prod` works there too, even on a
+host brought up by hand.
 
 ### Manual compose commands on the host
 
@@ -279,7 +312,8 @@ flow-deploy compose run --rm web python manage.py migrate
 DEPLOY_TAG=v1.3.0 flow-deploy compose up -d   # an explicit DEPLOY_TAG wins
 ```
 
-The deployed tag is read from the running app containers when they all agree,
+The deployed tag is read from the running app containers (those that follow
+`DEPLOY_TAG`) when they all agree,
 else from `.git/deploy-tag` (written by every successful whole-project deploy)
 when nothing is running. Mixed or untagged images, or nothing to go on, are an
 error ("set DEPLOY_TAG"), never a guess. `flow-deploy status` shows it too.

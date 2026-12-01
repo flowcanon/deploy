@@ -35,12 +35,13 @@ def image_id_for(tag: str) -> str:
 class Ctr:
     id: str
     service: str
-    tag: str  # the DEPLOY_TAG it was created from
+    tag: str  # its image's tag: the DEPLOY_TAG it was created from, or a pinned version
     image_id: str
     created: int
     state: str = "running"
     ref: str = ""  # what docker ps shows as Image; defaults to REPO:tag
     exit_code: int | None = None
+    config_hash: str = ""
 
 
 def ok(out: str = "") -> process.Result:
@@ -78,6 +79,8 @@ class FakeHost:
         self.hooks: list[tuple[str, object]] = []  # (substring, callback) run before a command
         self.calls: list[list[str]] = []
         self.envs: list[dict | None] = []
+        # Compose config by git ref: checking one out switches self.compose.
+        self.releases: dict[str, dict] = {}
         self.new_sessions: list[list[str]] = []
         self._ids = itertools.count(1)
         self._clock = itertools.count(1)
@@ -88,15 +91,22 @@ class FakeHost:
     # -- setup -------------------------------------------------------------
 
     def add(self, service: str, tag: str, ref: str | None = None, state: str = "running") -> Ctr:
-        image_id = self.images.setdefault(tag, image_id_for(tag))
+        """A container for ``service``, created with DEPLOY_TAG=``tag``.
+
+        A pinned service's container runs its pinned image whatever ``tag`` says.
+        """
+        image = self._image(service, tag)
+        key = self._key(image)
+        image_id = self.images.setdefault(key, image_id_for(key))
         ctr = Ctr(
             id=f"{service}{next(self._ids):03d}",
             service=service,
-            tag=tag,
+            tag=key,
             image_id=image_id,
             created=next(self._clock),
             state=state,
-            ref=ref or f"{REPO}:{tag}",
+            ref=ref or image,
+            config_hash=self._hash(service, tag),
         )
         self.ctrs.append(ctr)
         return ctr
@@ -204,17 +214,22 @@ class FakeHost:
             return ok(self.sha + "\n")
         if args[:2] == ["checkout", "--detach"]:
             self.sha = args[2]
+            self.compose = self.releases.get(self.sha, self.compose)
             return ok()
         raise AssertionError(f"FakeHost: unexpected git {args}")
 
     def _compose(self, args, tag):
+        if args[:2] == ["config", "--hash"]:
+            return ok(f"{args[2]} {self._hash(args[2], tag)}\n")
         if args[:1] == ["config"]:
             return ok(yaml.safe_dump(self._rendered(tag)))
         if args[:1] == ["pull"]:
-            if tag in self.unpullable:
-                return fail(f"manifest for {REPO}:{tag} not found")
+            image = self._image(args[-1], tag)
+            key = self._key(image)
+            if key in self.unpullable:
+                return fail(f"manifest for {image} not found")
             # A pull fetches what the registry has now, moving a re-pushed tag.
-            self.images[tag] = self.registry.get(tag) or self.images.get(tag) or image_id_for(tag)
+            self.images[key] = self.registry.get(key) or self.images.get(key) or image_id_for(key)
             return ok()
         if args[:1] == ["up"]:
             return self._up(args, tag)
@@ -229,6 +244,22 @@ class FakeHost:
             services[name] = svc
         return {"name": self.project, "services": services}
 
+    def _image(self, service, tag):
+        """``service``'s image rendered with DEPLOY_TAG=``tag``."""
+        svc = self.compose["services"].get(service)
+        return self._rendered(tag)["services"][service]["image"] if svc else f"{REPO}:{tag}"
+
+    @staticmethod
+    def _key(image):
+        """The tag the fake keys images by: ``repo:tag``'s tag, or latest."""
+        name = image.rsplit("/", 1)[-1]
+        return name.rsplit(":", 1)[1] if ":" in name else "latest"
+
+    def _hash(self, service, tag):
+        """Like compose's config hash: of the service's rendered config."""
+        svc = self._rendered(tag)["services"].get(service, {"image": f"{REPO}:{tag}"})
+        return hashlib.sha256(json.dumps(svc, sort_keys=True).encode()).hexdigest()
+
     def _live(self, service):
         return [
             c for c in self.ctrs if c.service == service and c.state in ("running", "restarting")
@@ -239,15 +270,17 @@ class FakeHost:
         replicas = 1
         if "--scale" in args:
             replicas = int(args[args.index("--scale") + 1].split("=")[1])
-        if tag not in self.images:  # compose pulls a missing image
-            if tag in self.unpullable:
-                return fail(f"No such image: {REPO}:{tag}")
-            self.images[tag] = self.registry.get(tag, image_id_for(tag))
+        image = self._image(service, tag)
+        key = self._key(image)
+        if key not in self.images:  # compose pulls a missing image
+            if key in self.unpullable:
+                return fail(f"No such image: {image}")
+            self.images[key] = self.registry.get(key, image_id_for(key))
         if service in self.stuck:
             return ok()
         live = self._live(service)
         if "--no-recreate" not in args:
-            for ctr in [c for c in live if c.tag != tag]:
+            for ctr in [c for c in live if c.config_hash != self._hash(service, tag)]:
                 self.ctrs.remove(ctr)
                 live.remove(ctr)
                 live.append(self.add(service, tag))
@@ -310,6 +343,8 @@ class FakeHost:
             return ok("unhealthy\n" if sick else "healthy\n")
         if any(i not in by_id for i in ids):
             return fail("No such container")
+        if "config-hash" in fmt:
+            return ok("".join(f"{i}{'0' * 8} {by_id[i].config_hash}\n" for i in ids))
         return ok("".join(f"{i}{'0' * 8} {by_id[i].image_id}\n" for i in ids))
 
     def _stop(self, ctr_id):

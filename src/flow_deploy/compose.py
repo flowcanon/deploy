@@ -54,3 +54,22 @@ def compose_config(
     if result.returncode != 0:
         raise RuntimeError(f"compose config failed: {result.stderr}")
     return yaml.safe_load(result.stdout)
+
+
+def config_hash(
+    service: str, env: dict[str, str] | None = None, cmd: list[str] | None = None
+) -> str | None:
+    """The config hash compose would label ``service``'s containers with, or None.
+
+    The same hash compose compares to decide whether `up` recreates a
+    container, so equal hashes mean the config is unchanged.
+    """
+    command = (cmd or resolve_command()) + ["config", "--hash", service]
+    result = process.run(command, env=env)
+    if result.returncode != 0:
+        return None
+    for line in result.stdout.splitlines():
+        name, _, digest = line.strip().partition(" ")
+        if name == service and digest:
+            return digest
+    return None

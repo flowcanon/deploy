@@ -1,6 +1,10 @@
 """Parse compose config into ServiceConfig objects."""
 
+import hashlib
+import json
 from dataclasses import dataclass
+
+from flow_deploy import containers
 
 # rolling: start the new container beside the old, health-check, then drain
 #   the old one. No downtime; old and new briefly overlap.
@@ -28,6 +32,9 @@ class ServiceConfig:
     port: int | None = None
     dir: str | None = None
     strategy: str = "rolling"
+    # A digest of the top-level networks, volumes, secrets and configs it
+    # uses: changes there leave compose's config hash for it as it was.
+    resources: str = ""
 
     @property
     def is_app(self) -> bool:
@@ -36,6 +43,16 @@ class ServiceConfig:
     @property
     def drains_first(self) -> bool:
         return self.strategy == "drain-first"
+
+    def pins_image(self, tag: str) -> bool:
+        """True when the image (rendered with DEPLOY_TAG=``tag``) doesn't follow DEPLOY_TAG.
+
+        A pinned image (``vaultwarden/server:1.32.0``, or one with no tag at
+        all) is fixed by the compose file, so the git ref that's checked out
+        names the release, not DEPLOY_TAG. A service with no image (built
+        locally) isn't pinned.
+        """
+        return self.image is not None and containers.image_tag(self.image) != tag
 
 
 def _get_label(labels: dict, key: str, default=None):
@@ -106,11 +123,36 @@ def parse_services(compose_dict: dict) -> list[ServiceConfig]:
                 port=port,
                 dir=svc_dir,
                 strategy=_get_label(labels, "deploy.strategy", "rolling"),
+                resources=_resources_digest(svc, compose_dict),
             )
         )
 
     configs.sort(key=lambda s: (s.order, s.file_order))
     return configs
+
+
+RESOURCE_KINDS = ("networks", "volumes", "secrets", "configs")
+
+
+def _resources_digest(svc: dict, compose_dict: dict) -> str:
+    """A digest of the top-level definitions ``svc`` refers to, as `compose config` renders them.
+
+    A release that renames a network or volume, or points a secret at another
+    file, changes these and not the service: its config hash stays the same.
+    """
+    used = {}
+    for kind in RESOURCE_KINDS:
+        refs = svc.get(kind) or {}
+        if kind == "networks":
+            keys = list(refs) or ["default"]
+        else:
+            keys = [r.get("source") for r in refs if isinstance(r, dict)]
+            if kind == "volumes":
+                vols = [r for r in refs if isinstance(r, dict)]
+                keys = [r.get("source") for r in vols if r.get("type") == "volume"]
+        top = compose_dict.get(kind) or {}
+        used[kind] = {str(k): top.get(k) for k in keys if k}
+    return hashlib.sha256(json.dumps(used, sort_keys=True, default=str).encode()).hexdigest()
 
 
 def validate_healthchecks(services: list[ServiceConfig]) -> list[str]:
