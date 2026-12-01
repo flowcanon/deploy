@@ -1,5 +1,10 @@
 # Changelog
 
+### [0.3.4](https://github.com/flowcanon/deploy/compare/v0.3.3...v0.3.4) (2026-12-01)
+
+- Document pinned images and Cloudflare Access deploys [#47](https://github.com/flowcanon/deploy/pull/47)
+
+
 ### [0.3.3](https://github.com/flowcanon/deploy/compare/v0.3.2...v0.3.3) (2026-12-01)
 
 - Deploy to coruscant through Cloudflare Access [#45](https://github.com/flowcanon/deploy/pull/45)
