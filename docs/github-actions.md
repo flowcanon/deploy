@@ -31,6 +31,8 @@ DOCKER_IMAGE=ghcr.io/yourorg/yourproject:${DEPLOY_TAG:-latest}
 
 A bare `DOCKER_IMAGE=ghcr.io/yourorg/yourproject` (no tag) always runs `:latest`, whatever you deploy; flow-deploy warns when it sees that.
 
+- **Or pin a stock image in compose** (`image: vaultwarden/server:1.32.0`). There's nothing to build or push: the git ref is the release, and the deploy runs the images its compose file pins. A pinned service that hasn't changed since the last deploy is skipped. See the README's "Stock images pinned in compose".
+
 - **Use `flow-deploy compose` for manual commands on the server** (`flow-deploy compose up -d`, `flow-deploy compose run --rm web ...`). With `${DEPLOY_TAG:-latest}`, a plain `docker compose up -d` would move every service to `:latest`; `flow-deploy compose` sets `DEPLOY_TAG` to the deployed tag. Or have `script/prod` default it (see the README's Image Tags section).
 
 Version tags can be lightweight or annotated, and a re-pushed tag is picked up: flow-deploy runs `git fetch --tags --force`. If a deploy fails, every service goes back to the image it was running, named by its release tag or commit SHA.
@@ -133,6 +135,12 @@ Use the standalone action from [`flowcanon/deploy-action`](https://github.com/fl
 | `user` | No | — | Override deploy user |
 | `ssh-port` | No | — | Override SSH port |
 | `registry-token` | No | — | GHCR token for server auth |
+| `upgrade` | No | `false` | Upgrade flow-deploy on each host before deploying |
+| `version` | No | `latest` | flow-deploy version to install in the runner (`latest` or `vX.Y.Z`) |
+| `cf-access-hostname` | No | — | Reach the hosts' sshd through Cloudflare Access at this hostname instead of their SSH port (see below) |
+| `cf-access-client-id` | No | — | Access service token client ID (a secret) |
+| `cf-access-client-secret` | No | — | Access service token client secret (a secret) |
+| `cloudflared-version` | No | `2026.11.1` | cloudflared release to install for `cf-access-hostname` |
 
 ### Example Workflow
 
@@ -211,14 +219,38 @@ When a release job creates the version tag itself (for example `salsify/action-d
 
 The tag must be pushed to the repository before the deploy runs, since flow-deploy fetches it on the server.
 
+## Deploying Through Cloudflare Access
+
+A host's sshd doesn't have to be open to the internet. Put it behind a Cloudflare Tunnel route protected by an Access app, give the app a policy for an Access service token, and pass the hostname and token to the action:
+
+```yaml
+      - uses: flowcanon/deploy-action@master
+        with:
+          tag: ${{ github.ref_type == 'tag' && github.ref_name || github.sha }}
+          ssh-key: ${{ secrets.DEPLOY_SSH_KEY }}
+          host: ${{ vars.HOST_NAME }}
+          user: ${{ vars.HOST_USER }}
+          ssh-port: ${{ vars.SSH_PORT }}
+          registry-token: ${{ secrets.GITHUB_TOKEN }}
+          cf-access-hostname: ${{ vars.CF_ACCESS_HOSTNAME }}
+          cf-access-client-id: ${{ secrets.CF_ACCESS_CLIENT_ID }}
+          cf-access-client-secret: ${{ secrets.CF_ACCESS_CLIENT_SECRET }}
+```
+
+The action installs `cloudflared` and writes the token into a private (0700) proxy script, never into the job's environment or onto a command line. After host discovery, it points only the deploy hosts at that proxy (a `ProxyCommand` in the runner's `~/.ssh/config`); anything else the job reaches over ssh, such as github.com, stays direct. The deploy user, key and port are unchanged: the tunnel delivers the connection to sshd.
+
+Every host in the deploy goes through the one hostname, so this suits single-host projects. Keep the hostname in a variable, like `HOST_NAME`, if the repo is public. Without `cf-access-hostname` the action behaves exactly as before.
+
 ## What the Action Does
 
 For each host group discovered from your compose config:
 
-1. **SSH agent** — loads your deploy key
-2. **Discover hosts** — parses `docker-compose.yml` for `x-deploy` and `deploy.*` labels, groups services by `(host, user, port, dir)`
-3. **GHCR login** — authenticates Docker on the server (and logs out after)
-4. **Deploy** — runs `flow-deploy deploy --tag <tag>` on the server (git fetch and detached checkout are handled by the tool)
+1. **Install** — installs flow-deploy in the runner (and, with `cf-access-hostname`, cloudflared and the Access proxy)
+2. **SSH agent** — loads your deploy key
+3. **Discover hosts** — parses `docker-compose.yml` for `x-deploy` and `deploy.*` labels, groups services by `(host, user, port, dir)`
+4. **Upgrade** — with `upgrade: true`, runs `flow-deploy upgrade` on each host
+5. **GHCR login** — authenticates Docker on the server (and logs out after)
+6. **Deploy** — runs `flow-deploy deploy --tag <tag>` on the server (git fetch and detached checkout are handled by the tool)
 
 ## Host Discovery
 
@@ -284,8 +316,14 @@ Pass `registry-token: ${{ secrets.GITHUB_TOKEN }}` to the deploy action. The job
 Install it on the server: `curl -fsSL https://deploy.flowcanon.com/install | sh`
 Then start a new login shell or run `. ~/.profile`.
 
-**`warning: web's image (...) doesn't use DEPLOY_TAG`:**
-The rendered image doesn't end in `:<tag>`, so the deploy doesn't change what that service runs. Make the image (or `DOCKER_IMAGE` in `.env`) end in `:${DEPLOY_TAG:-latest}`.
+**`web: example/web:1.0 (pinned in compose)`:**
+Not an error. The image doesn't end in `:<tag>`, so it's pinned: the deploy runs what the checked-out compose file names. If you meant it to follow the deploy, make the image (or `DOCKER_IMAGE` in `.env`) end in `:${DEPLOY_TAG:-latest}`.
+
+**`warning: web's image (...) is neither pinned to a version nor follows DEPLOY_TAG`:**
+The image has no tag, or `:latest`, so a revert can't bring back the build it replaces. Pin a version, or name it `repo:${DEPLOY_TAG:-latest}`.
+
+**ssh to the host fails with `cf-access-hostname` set:**
+Access refused the service token, or the tunnel route doesn't reach sshd. Check that the Access app has a Service Auth policy for the token, and that the tunnel routes the hostname to `ssh://<host>:<sshd port>`.
 
 **`manifest unknown` pulling `<image>:v1.4.0`:**
 CI didn't push the image under that tag. Push the version tag as well as the SHA, or deploy by SHA.

@@ -550,6 +550,8 @@ For multi-host deploys or when you want host discovery from compose labels, use 
 4. SSHes to each host: `flow-deploy deploy --tag <tag>`
 5. Streams logs back to GitHub Actions
 
+With `cf-access-hostname` and an Access service token, the action reaches each host's sshd through `cloudflared access ssh` (a Cloudflare Tunnel route behind an Access app) instead of the host's SSH port. Only the discovered deploy hosts are proxied, and the token is kept in a 0700 proxy script, out of the job's environment and off command lines. Without it, ssh is direct.
+
 **Cancelling the workflow does not cancel the remote deploy.** The action runs ssh without a pty, so sshd sends the remote `flow-deploy` no signal when the connection drops; `tests/integration/test_ci_cancel.py` verifies this against a real sshd. The deploy runs to completion, or reverts on its own failure, and its output to the closed session is discarded. Running ssh with `-tt` would deliver SIGHUP and make a cancel revert, but every dropped connection would then revert a deploy too.
 
 ```yaml
