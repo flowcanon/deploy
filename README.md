@@ -290,9 +290,9 @@ secrets and configs it uses (compared with the last deploy's record), and its
 containers are running and healthy. So bumping one image restarts only that
 service. The first deploy on a host has no record to compare with and
 redeploys everything once. Changes to the *contents* of bind-mounted files
-aren't covered and don't redeploy anything. A pin without a version (`:latest`) is redeployed whenever
-upstream moves it, but a revert can't bring back the old build, and the deploy
-warns. A stack can mix pinned and `DEPLOY_TAG` services.
+aren't covered and don't redeploy anything. A pin without a version
+(`:latest`) is redeployed whenever upstream moves it, but a revert can't bring
+back the old build, and the deploy warns. A stack can mix pinned and `DEPLOY_TAG` services.
 
 On an all-pinned stack, `flow-deploy tag` prints the deployed ref (from
 `.git/deploy-tag` when it records the checked-out commit), otherwise the

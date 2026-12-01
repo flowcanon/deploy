@@ -122,8 +122,7 @@ jobs:
 
       # ssh to coruscant goes through Cloudflare Access (a tunnel route to
       # sshd) rather than its public SSH port.
-      # @cf-access until flowcanon/deploy-action#1 merges, then @master.
-      - uses: flowcanon/deploy-action@cf-access
+      - uses: flowcanon/deploy-action@master
         with:
           tag: ${{ steps.deploy_tag.outputs.tag }}
           ssh-key: ${{ secrets.DEPLOY_SSH_KEY }}
