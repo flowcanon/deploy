@@ -1,5 +1,13 @@
 # Changelog
 
+### [0.3.2](https://github.com/flowcanon/deploy/compare/v0.3.1...v0.3.2) (2026-12-01)
+
+- Deploy stock images pinned in compose [#44](https://github.com/flowcanon/deploy/pull/44)
+- Ignore dist/, where binaries are built [#41](https://github.com/flowcanon/deploy/pull/41)
+- Keep the shared 5xx error pages [#43](https://github.com/flowcanon/deploy/pull/43)
+- Version-tag release deploys; faster integration suite [#39](https://github.com/flowcanon/deploy/pull/39)
+
+
 ### [0.3.1](https://github.com/flowcanon/deploy/compare/v0.3.0...v0.3.1) (2026-10-11)
 
 - Drain-first deploys, version-tag deploys, and exact reverts [#31](https://github.com/flowcanon/deploy/pull/31)
